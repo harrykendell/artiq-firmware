@@ -8,7 +8,13 @@ use urc::Urc;
 use board_artiq::drtio_routing;
 use core::cell::RefCell;
 
-const BUFFER_SIZE: usize = 512 * 1024;
+const BUFFER_SIZE: usize = 2 * 1024 * 1024;
+
+// Experimental standalone mode is opt-in at boot; the upstream destructive
+// protocol and DRTIO path remain unchanged when the flag is absent.
+#[cfg(not(has_drtio))]
+#[path = "analyzer_snapshot.rs"]
+mod snapshot;
 
 #[repr(align(64))]
 struct Buffer {
@@ -147,6 +153,19 @@ fn worker(stream: &mut TcpStream, _io: &Io, _aux_mutex: &Mutex,
 pub fn thread(io: Io, aux_mutex: &Mutex, ddma_mutex: &Mutex, subkernel_mutex: &Mutex,
     routing_table: &Urc<RefCell<drtio_routing::RoutingTable>>,
     up_destinations: &Urc<RefCell<[bool; drtio_routing::DEST_COUNT]>>) {
+    #[cfg(not(has_drtio))]
+    {
+        let mode = board_misoc::config::read_str("rtio_analyzer_snapshot", |r| match r {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0
+        });
+        if mode != 0 {
+            snapshot::run(&io, mode == 2);
+            return;
+        }
+    }
+
     let listener = TcpListener::new(&io, 65535);
     listener.listen(1382).expect("analyzer: cannot listen");
 

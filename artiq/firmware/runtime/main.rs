@@ -198,6 +198,8 @@ fn startup() {
     let subkernel_mutex = sched::Mutex::new();
 
     let mut scheduler = sched::Scheduler::new(interface);
+    scheduler.enable_kernel_priority(
+        board_misoc::config::read_str("rtio_kernel_priority", |r| r == Ok("1")));
     let io = scheduler.io();
 
     if use_dhcp {

@@ -891,7 +891,7 @@ fn respawn<F>(io: &Io, handle: &mut Option<ThreadHandle>, f: F)
         }
     }
 
-    *handle = Some(io.spawn(32768, f))
+    *handle = Some(io.spawn_kernel(32768, f))
 }
 
 pub fn thread(io: Io, aux_mutex: &Mutex,

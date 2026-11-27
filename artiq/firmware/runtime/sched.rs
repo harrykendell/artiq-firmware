@@ -13,6 +13,7 @@ use smoltcp::iface::{Interface, Route, SocketHandle};
 
 use io::{Read, Write};
 use board_misoc::clock;
+use board_artiq::{mailbox, rpc_queue};
 use urc::Urc;
 use board_misoc::ethmac::EthernetDevice;
 use smoltcp::phy::Tracer;
@@ -53,11 +54,12 @@ enum WaitResult {
 struct Thread {
     generator:   Generator<'static, WaitResult, WaitRequest, OwnedStack>,
     waiting_for: WaitRequest,
-    interrupted: bool
+    interrupted: bool,
+    kernel_priority: bool
 }
 
 impl Thread {
-    unsafe fn new<F>(io: &Io, stack_size: usize, f: F) -> ThreadHandle
+    unsafe fn new<F>(io: &Io, stack_size: usize, kernel_priority: bool, f: F) -> ThreadHandle
             where F: 'static + FnOnce(Io) + Send {
         let spawned = io.spawned.clone();
         let network = io.network.clone();
@@ -76,8 +78,23 @@ impl Thread {
                 event:   None,
                 timeout: None
             },
-            interrupted: false
+            interrupted: false,
+            kernel_priority
         })
+    }
+
+    fn ready(&self, now: u64) -> Option<WaitResult> {
+        if self.interrupted {
+            Some(WaitResult::Interrupted)
+        } else if self.waiting_for.event.is_none() && self.waiting_for.timeout.is_none() {
+            Some(WaitResult::Completed)
+        } else if self.waiting_for.timeout.map(|instant| now >= instant).unwrap_or(false) {
+            Some(WaitResult::TimedOut)
+        } else if self.waiting_for.event.map(|event| unsafe { (*event)() }).unwrap_or(false) {
+            Some(WaitResult::Completed)
+        } else {
+            None
+        }
     }
 
     pub fn terminated(&self) -> bool {
@@ -123,6 +140,8 @@ pub struct Scheduler {
     spawned: Urc<RefCell<Vec<ThreadHandle>>>,
     network: Urc<RefCell<Network>>,
     run_idx: usize,
+    kernel_priority_enabled: bool,
+    priority_streak: u8,
 }
 
 impl Scheduler {
@@ -132,6 +151,8 @@ impl Scheduler {
             spawned: Urc::new(RefCell::new(Vec::new())),
             network: Urc::new(RefCell::new(network)),
             run_idx: 0,
+            kernel_priority_enabled: false,
+            priority_streak: 0,
         }
     }
 
@@ -143,49 +164,71 @@ impl Scheduler {
         }
     }
 
+    pub fn enable_kernel_priority(&mut self, enabled: bool) {
+        self.kernel_priority_enabled = enabled;
+        self.priority_streak = 0;
+    }
+
+    fn resume_thread(&mut self, index: usize, ready: WaitResult) {
+        let result = {
+            let mut thread = self.threads[index].0.borrow_mut();
+            if let WaitResult::Interrupted = ready {
+                thread.interrupted = false;
+            }
+            thread.generator.resume(ready)
+        };
+        match result {
+            None => {
+                self.threads.remove(index);
+                // Adjust the ordinary round-robin cursor when a prioritized
+                // thread terminates without moving that cursor.
+                if self.threads.is_empty() { self.run_idx = 0; }
+                else if index <= self.run_idx {
+                    self.run_idx = self.run_idx.checked_sub(1)
+                        .unwrap_or(self.threads.len()-1);
+                }
+                self.run_idx %= self.threads.len().max(1);
+            },
+            Some(wait_request) => {
+                self.threads[index].0.borrow_mut().waiting_for = wait_request;
+            }
+        }
+    }
+
     pub fn run(&mut self) {
         self.threads.append(&mut *self.spawned.borrow_mut());
-        if self.threads.len() == 0 { return }
-
+        if self.threads.is_empty() { return }
         let now = clock::get_ms();
-        let start_idx = self.run_idx;
-        loop {
-            self.run_idx = (self.run_idx + 1) % self.threads.len();
-
-            let result = {
-                let &mut Thread { ref mut generator, ref mut interrupted, ref waiting_for } =
-                    &mut *self.threads[self.run_idx].0.borrow_mut();
-                if *interrupted {
-                    *interrupted = false;
-                    generator.resume(WaitResult::Interrupted)
-                } else if waiting_for.event.is_none() && waiting_for.timeout.is_none() {
-                    generator.resume(WaitResult::Completed)
-                } else if waiting_for.timeout.map(|instant| now >= instant).unwrap_or(false) {
-                    generator.resume(WaitResult::TimedOut)
-                } else if waiting_for.event.map(|event| unsafe { (*event)() }).unwrap_or(false) {
-                    generator.resume(WaitResult::Completed)
-                } else if self.run_idx == start_idx {
-                    // We've checked every thread and none of them are runnable.
-                    break
-                } else {
-                    continue
-                }
-            };
-
-            match result {
-                None => {
-                    // The thread has terminated.
-                    self.threads.remove(self.run_idx);
-                    self.run_idx = 0
-                },
-                Some(wait_request) => {
-                    // The thread has suspended itself.
-                    let mut thread = self.threads[self.run_idx].0.borrow_mut();
-                    thread.waiting_for = wait_request
+        // At most two additional ready kernel-worker turns between ordinary
+        // round-robin selections. Always return to main.run_network between
+        // turns. Never prefer an idle kernel worker simply because it yields.
+        if self.kernel_priority_enabled && self.priority_streak < 2
+            && (mailbox::pending() || !rpc_queue::empty()) {
+            let mut selected = None;
+            for (index, handle) in self.threads.iter().enumerate() {
+                let thread = handle.0.borrow();
+                if thread.kernel_priority {
+                    if let Some(ready) = thread.ready(now) {
+                        selected = Some((index, ready));
+                        break;
+                    }
                 }
             }
-
-            break
+            if let Some((index, ready)) = selected {
+                self.priority_streak += 1;
+                self.resume_thread(index, ready);
+                return;
+            }
+        }
+        self.priority_streak = 0;
+        for _ in 0..self.threads.len() {
+            self.run_idx = (self.run_idx + 1) % self.threads.len();
+            let ready = self.threads[self.run_idx].0.borrow().ready(now);
+            if let Some(ready) = ready {
+                let index = self.run_idx;
+                self.resume_thread(index, ready);
+                break;
+            }
         }
     }
 
@@ -213,7 +256,17 @@ pub struct Io<'a> {
 impl<'a> Io<'a> {
     pub fn spawn<F>(&self, stack_size: usize, f: F) -> ThreadHandle
             where F: 'static + FnOnce(Io) + Send {
-        let handle = unsafe { Thread::new(self, stack_size, f) };
+        self.spawn_with_priority(stack_size, false, f)
+    }
+
+    pub fn spawn_kernel<F>(&self, stack_size: usize, f: F) -> ThreadHandle
+            where F: 'static + FnOnce(Io) + Send {
+        self.spawn_with_priority(stack_size, true, f)
+    }
+
+    fn spawn_with_priority<F>(&self, stack_size: usize, priority: bool, f: F) -> ThreadHandle
+            where F: 'static + FnOnce(Io) + Send {
+        let handle = unsafe { Thread::new(self, stack_size, priority, f) };
         self.spawned.borrow_mut().push(handle.clone());
         handle
     }
@@ -334,14 +387,15 @@ pub struct TcpSocketHandle(SocketHandle);
 pub struct TcpListener<'a> {
     io:          &'a Io<'a>,
     handle:      Cell<SocketHandle>,
-    buffer_size: Cell<usize>,
+    rx_size: usize,
+    tx_size: usize,
     endpoint:    Cell<IpEndpoint>
 }
 
 impl<'a> TcpListener<'a> {
-    fn new_lower(io: &'a Io<'a>, buffer_size: usize) -> SocketHandle {
-        let rx_buffer = vec![0; buffer_size];
-        let tx_buffer = vec![0; buffer_size];
+    fn new_lower(io: &'a Io<'a>, rx_size: usize, tx_size: usize) -> SocketHandle {
+        let rx_buffer = vec![0; rx_size];
+        let tx_buffer = vec![0; tx_size];
         io.network
             .borrow_mut()
             .add_socket(TcpSocketLower::new(
@@ -350,11 +404,16 @@ impl<'a> TcpListener<'a> {
     }
 
     pub fn new(io: &'a Io<'a>, buffer_size: usize) -> TcpListener<'a> {
+        Self::new_asymmetric(io, buffer_size, buffer_size)
+    }
+
+    pub fn new_asymmetric(io: &'a Io<'a>, rx_size: usize, tx_size: usize) -> TcpListener<'a> {
         TcpListener {
-            io:          io,
-            handle:      Cell::new(Self::new_lower(io, buffer_size)),
-            buffer_size: Cell::new(buffer_size),
-            endpoint:    Cell::new(IpEndpoint::default())
+            io:       io,
+            handle:   Cell::new(Self::new_lower(io, rx_size, tx_size)),
+            rx_size:  rx_size,
+            tx_size:  tx_size,
+            endpoint: Cell::new(IpEndpoint::default())
         }
     }
 
@@ -371,6 +430,10 @@ impl<'a> TcpListener<'a> {
 
     pub fn can_accept(&self) -> bool {
         self.with_lower(|s| s.is_active())
+    }
+
+    pub fn ready_to_accept(&self) -> bool {
+        self.with_lower(|s| s.may_send() || s.may_recv())
     }
 
     pub fn local_endpoint(&self) -> IpEndpoint {
@@ -408,7 +471,7 @@ impl<'a> TcpListener<'a> {
         };
         accepted.with_lower(|s| s.set_nagle_enabled(false));
 
-        self.handle.set(Self::new_lower(self.io, self.buffer_size.get()));
+        self.handle.set(Self::new_lower(self.io, self.rx_size, self.tx_size));
         match self.listen(self.endpoint.get()) {
             Ok(()) => (),
             _ => unreachable!()

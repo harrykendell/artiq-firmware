@@ -20,6 +20,13 @@ pub fn acknowledged() -> bool {
     }
 }
 
+pub fn pending() -> bool {
+    unsafe {
+        let data = read_volatile(MAILBOX);
+        data != 0 && data != LAST
+    }
+}
+
 pub fn receive() -> usize {
     unsafe {
         let data = read_volatile(MAILBOX);
