@@ -226,14 +226,7 @@ fn startup() {
         io.spawn(4096, move |io| { moninj::thread(io, &aux_mutex, &ddma_mutex, &subkernel_mutex, &drtio_routing_table) });
     }
     #[cfg(has_rtio_analyzer)]
-    {
-        let aux_mutex = aux_mutex.clone();
-        let ddma_mutex = ddma_mutex.clone();
-        let subkernel_mutex = subkernel_mutex.clone();
-        let drtio_routing_table = drtio_routing_table.clone();
-        let up_destinations = up_destinations.clone();
-        io.spawn(16384, move |io| { analyzer::thread(io, &aux_mutex, &ddma_mutex, &subkernel_mutex, &drtio_routing_table, &up_destinations) });
-    }
+    io.spawn(16384, analyzer::thread);
 
     #[cfg(has_grabber)]
     io.spawn(4096, grabber_thread);

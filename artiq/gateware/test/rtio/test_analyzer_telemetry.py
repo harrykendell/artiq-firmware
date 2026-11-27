@@ -8,7 +8,7 @@ from artiq.gateware.rtio.sed.lane_distributor import LaneDistributor
 from artiq.gateware.rtio.sed.fifos import FIFOs
 from artiq.gateware.rtio.sed.layouts import seqn_width
 from artiq.gateware.rtio.analyzer import AnalyzerTelemetry, MessageEncoder
-from artiq.coredevice.analyzer_telemetry import decode_record, legacy_record
+from artiq.coredevice.analyzer_telemetry import decode_record
 
 
 class DUT(Module):
@@ -100,8 +100,6 @@ class TestAnalyzerTelemetry(unittest.TestCase):
         self.assertEqual(counts["enqueued"],8)
         self.assertEqual(counts["dropped"],0)
         self.assertEqual(counts["overflow"],0)
-        for r in raw:
-            self.assertEqual(decode_record(legacy_record(r,extended=True))["address"],0x55)
 
     def test_spread_and_fifo_full(self):
         def stimulus(d):

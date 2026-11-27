@@ -57,21 +57,3 @@ def decode_record(raw, *, extended=False):
                        read_start=timestamp if flags & 8 else None,
                        read_wait_mu=counter-timestamp if flags & 8 else None)
     return row
-
-
-def legacy_record(raw, *, extended=False):
-    """Convert extended primary records for an old reader. Sparse new
-    diagnostics have no exact legacy representation, return None for those.
-    """
-    if not extended:
-        return raw
-    row = decode_record(raw, extended=True)
-    kind = row["kind"]
-    data, address, counter, timestamp, type_channel = RECORD.unpack(raw)
-    if kind == 0:
-        return RECORD.pack(data, row["address"], counter, timestamp, type_channel)
-    if kind == 1:
-        return RECORD.pack(row["data"], 0, counter, timestamp, type_channel)
-    if kind == 2 and row["exception_type"] == DIAGNOSTIC:
-        return None
-    return raw
