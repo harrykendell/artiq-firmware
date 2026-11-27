@@ -9,6 +9,8 @@ import struct
 RECORD = struct.Struct(">QIQQI")
 TRACE_MAGIC = 0b101101
 DIAGNOSTIC = 0x70
+RESET_SNAPSHOT = 0x71
+LIFECYCLE = 0x72
 OUTCOMES = {
     0: "unknown", 1: "accepted", 2: "sequence_error", 3: "underflow",
     4: "quashed", 5: "fifo_rejected", 6: "reset",
@@ -45,7 +47,7 @@ def decode_record(raw, *, extended=False):
                        read_wait_mu=counter-start)
     elif kind == 2:
         row["exception_type"] = raw[11]
-        if extended and raw[11] == DIAGNOSTIC:
+        if extended and raw[11] in (DIAGNOSTIC, RESET_SNAPSHOT):
             bits = int.from_bytes(raw[:11], "big")
             flags = bits & 255
             if not flags or flags & ~15:
@@ -54,6 +56,15 @@ def decode_record(raw, *, extended=False):
                        collision_channel=(bits >> 8) & 0xffff if flags & 2 else None,
                        busy_channel=(bits >> 24) & 0xffff if flags & 4 else None,
                        timeout_channel=(bits >> 40) & 0xffff if flags & 8 else None,
-                       read_start=timestamp if flags & 8 else None,
-                       read_wait_mu=counter-timestamp if flags & 8 else None)
+                       read_start=timestamp if flags & 8 and raw[11] == DIAGNOSTIC else None,
+                       read_wait_mu=counter-timestamp if flags & 8 and raw[11] == DIAGNOSTIC else None)
+            if raw[11] == RESET_SNAPSHOT:
+                if not row["reset"]:
+                    raise ValueError("reset snapshot without reset")
+                row.update(reset_generation=(bits >> 56) & 0xffffffff,
+                           fifo_levels=[(timestamp >> (8*i)) & 255 for i in range(8)])
+        elif extended and raw[11] == LIFECYCLE:
+            bits = int.from_bytes(raw[:11], "big")
+            row.update(marker_kind=bits & 255, marker_sequence=(bits >> 8) & 0xffffffff,
+                       rid=timestamp & 0xffffffff, kernel_id=timestamp >> 32)
     return row

@@ -32,6 +32,7 @@ from artiq.language.core import host_only, set_watchdog_factory, TerminationRequ
 from artiq.language.types import TBool
 from artiq.compiler import import_cache
 from artiq.coredevice.core import CompileError, _render_diagnostic
+from artiq.coredevice.analyzer_lifecycle import ExperimentTrace
 from artiq import __version__ as artiq_version
 
 
@@ -99,12 +100,18 @@ class Scheduler:
         self.pipeline_name = pipeline_name
         self.expid = expid
         self.priority = priority
+        self.rtio_trace = None
 
     pause_noexc = staticmethod(make_parent_action("pause"))
     @host_only
     def pause(self):
+        trace = self.rtio_trace
+        if trace is not None:
+            trace.pause()
         if self.pause_noexc():
             raise TerminationRequested
+        if trace is not None:
+            trace.resume()
 
     _check_pause = staticmethod(make_parent_action("scheduler_check_pause"))
     def check_pause(self, rid=None) -> TBool:
@@ -354,14 +361,24 @@ def main():
                 put_completed()
             elif action == "run":
                 run_time = time.time()
+                scheduler = device_mgr.virtual_devices["scheduler"]
+                trace = ExperimentTrace.for_worker(device_mgr, scheduler)
+                scheduler.rtio_trace = trace
+                failed = True
                 try:
                     exp_inst.run()
+                    failed = False
                 except:
+                    if trace is not None:
+                        trace.finish(True)
                     # Only write results in run() on failure; on success wait
                     # for end of analyze stage.
                     write_results()
                     raise
                 finally:
+                    if trace is not None:
+                        trace.finish(failed)
+                    scheduler.rtio_trace = None
                     try:
                         device_mgr.notify_run_end()
                     except:

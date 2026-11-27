@@ -47,6 +47,8 @@ assert layout_len(stopped_layout) == message_len
 # Keep the 8-bit physical address and 24-bit CRI channel intact.
 TRACE_MAGIC = 0b101101
 TRACE_DIAGNOSTIC = 0x70
+TRACE_RESET_SNAPSHOT = 0x71
+TRACE_LIFECYCLE = 0x72
 TRACE_ACCEPTED = 1
 TRACE_SEQUENCE = 2
 TRACE_UNDERFLOW = 3
@@ -66,6 +68,14 @@ class AnalyzerTelemetry(Module):
         self.busy = sed.busy
         self.busy_channel = sed.busy_channel
         self.reset_generation = Signal(32)
+        # Sample before the synchronous rio reset clears the FIFO levels.
+        # This crate has eight lanes. Zero pad smaller simulation instances.
+        assert len(sed.fifos.trace_levels) <= 8
+        self.fifo_levels = Signal(64)
+        self.comb += self.fifo_levels.eq(Cat(*[
+            Cat(level, Constant(0, 8 - len(level))) if len(level) < 8 else level
+            for level in sed.fifos.trace_levels
+        ]))
         selected_lane = Signal(5)
         level = Signal(8)
         outcome = Signal(3)
@@ -95,6 +105,26 @@ class AnalyzerTelemetry(Module):
 class MessageEncoder(Module, AutoCSR):
     def __init__(self, tsc, cri, enable, telemetry=None, trace_enable=None):
         self.source = stream.Endpoint([("data", message_len)])
+
+        # Diagnostic injection is independent of the CRI and SED. The
+        # runtime serializes requests; acknowledgment reports FIFO admission,
+        # never waits on or applies backpressure to the experiment.
+        self.marker_kind = Signal(8)
+        self.marker_context = Signal(64)
+        self.marker_request = Signal()
+        self.marker_result = Signal(2)
+        self.marker_sequence = Signal(32)
+        self.marker_completed = Signal(32)
+        marker_outgoing = Signal()
+        marker = Record(exception_layout)
+        self.comb += [
+            marker.message_type.eq(MessageType.exception.value),
+            marker.channel.eq(0),
+            marker.rtio_counter.eq(tsc.full_ts_cri),
+            marker.exception_type.eq(TRACE_LIFECYCLE),
+            marker.padding0.eq(self.marker_context),
+            marker.padding1.eq(Cat(self.marker_kind, self.marker_sequence + 1)),
+        ]
 
         self.overflow = CSRStatus()
         self.overflow_reset = CSR()
@@ -193,12 +223,15 @@ class MessageEncoder(Module, AutoCSR):
                 diagnostic.message_type.eq(MessageType.exception.value),
                 diagnostic.channel.eq(0),
                 diagnostic.rtio_counter.eq(tsc.full_ts_cri),
-                diagnostic.exception_type.eq(TRACE_DIAGNOSTIC),
-                diagnostic.padding0.eq(Mux(timeout, read_start, 0)),
+                diagnostic.exception_type.eq(Mux(telemetry.reset,
+                    TRACE_RESET_SNAPSHOT, TRACE_DIAGNOSTIC)),
+                diagnostic.padding0.eq(Mux(telemetry.reset,
+                    telemetry.fifo_levels, Mux(timeout, read_start, 0))),
                 diagnostic.padding1.eq(Cat(flags,
                     Mux(telemetry.collision, collision_channel, 0),
                     Mux(telemetry.busy, busy_channel, 0),
-                    Mux(timeout, timeout_channel, 0)))
+                    Mux(timeout, timeout_channel, 0),
+                    Mux(telemetry.reset, telemetry.reset_generation + 1, 0)[:32]))
             ]
 
         stopped = Record(stopped_layout)
@@ -207,14 +240,39 @@ class MessageEncoder(Module, AutoCSR):
             stopped.rtio_counter.eq(tsc.full_ts_cri),
         ]
 
+        marker_stb = Signal()
+        reset_stb = Signal()
+        if telemetry is not None:
+            self.comb += [
+                marker_stb.eq(trace_enable & self.marker_request),
+                reset_stb.eq(trace_enable & telemetry.reset),
+            ]
         enable_r = Signal()
         stopping = Signal()
+        self.sync += [
+            If(self.marker_request,
+                self.marker_sequence.eq(self.marker_sequence + 1),
+                # If reset wins the arbitration, or capture is off, explicitly reject.
+                self.marker_result.eq(Mux(enable & ~stopping & marker_stb & ~reset_stb, 0, 2)),
+                If(~(enable & ~stopping & marker_stb & ~reset_stb),
+                    self.marker_completed.eq(self.marker_sequence + 1)
+                )
+            ).Elif(marker_outgoing,
+                self.marker_completed.eq(self.marker_sequence),
+                self.marker_result.eq(Mux(self.source.ack, 1, 2))
+            ),
+            marker_outgoing.eq(enable & ~stopping & marker_stb & ~reset_stb),
+        ]
         self.sync += [
             enable_r.eq(enable),
             If(~enable & enable_r, stopping.eq(1)),
 
             If(~stopping,
-                If(trace_enable & input_output_stb,
+                If(reset_stb,
+                    self.source.data.eq(diagnostic.raw_bits())
+                ).Elif(marker_stb,
+                    self.source.data.eq(marker.raw_bits())
+                ).Elif(trace_enable & input_output_stb,
                     self.source.data.eq(input_output.raw_bits())
                 ).Elif(exception_stb,
                     self.source.data.eq(exception.raw_bits())
@@ -225,7 +283,7 @@ class MessageEncoder(Module, AutoCSR):
                 ),
                 self.source.eop.eq(0),
                 self.source.stb.eq(enable &
-                                  (input_output_stb | exception_stb | diagnostic_stb)),
+                                  (input_output_stb | exception_stb | diagnostic_stb | marker_stb)),
 
                 If(self.overflow_reset.re, self.overflow.status.eq(0)),
                 If(self.source.stb & ~self.source.ack,
@@ -251,7 +309,7 @@ class MessageEncoder(Module, AutoCSR):
             suppressed = Signal(3)
             self.comb += [
                 candidates.eq((cri.cmd == cri_commands["write"]) + read_done
-                              + exception_stb + diagnostic_stb),
+                              + exception_stb + diagnostic_stb + marker_stb),
                 outgoing.eq(self.source.stb & ~self.source.eop),
                 accepted.eq(outgoing & self.source.ack),
                 lost.eq(outgoing & ~self.source.ack),
@@ -354,6 +412,20 @@ class Analyzer(Module, AutoCSR):
             self.trace_fifo_high_water = CSRStatus(8)
             self.trace_reset_generation = CSRStatus(32)
             self.trace_counter = CSRStatus(64)
+            self.trace_marker_kind = CSRStorage(8)
+            self.trace_marker_context = CSRStorage(64)
+            self.trace_marker = CSR()
+            self.trace_marker_result = CSRStatus(2)
+            self.trace_marker_sequence = CSRStatus(32)
+            self.trace_marker_completed = CSRStatus(32)
+            self.comb += [
+                self.message_encoder.marker_kind.eq(self.trace_marker_kind.storage),
+                self.message_encoder.marker_context.eq(self.trace_marker_context.storage),
+                self.message_encoder.marker_request.eq(self.trace_marker.re),
+                self.trace_marker_result.status.eq(self.message_encoder.marker_result),
+                self.trace_marker_sequence.status.eq(self.message_encoder.marker_sequence),
+                self.trace_marker_completed.status.eq(self.message_encoder.marker_completed),
+            ]
             fifo_level = self.fifo.fifo.level
             high_water = Signal(8)
             self.comb += trace_enable.eq(self.trace_enable.storage)

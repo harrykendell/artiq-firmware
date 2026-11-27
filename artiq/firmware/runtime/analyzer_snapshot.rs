@@ -155,7 +155,7 @@ fn copy_ring(io: &Io, start: u64, data: &mut [u8],
 fn trace_status() -> [u64; 8] {
     unsafe {
         csr::rtio_analyzer::trace_latch_write(1);
-        [1, csr::rtio_analyzer::trace_counter_read(),
+        [3, csr::rtio_analyzer::trace_counter_read(),
          csr::rtio_analyzer::trace_committed_read(),
          csr::rtio_analyzer::trace_generated_read() as u64,
          csr::rtio_analyzer::trace_enqueued_read() as u64,

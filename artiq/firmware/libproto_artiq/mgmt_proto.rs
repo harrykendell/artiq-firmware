@@ -66,6 +66,7 @@ pub enum Request {
     Reboot,
 
     DebugAllocator,
+    TraceBoundary { kind: u8, rid: u32 },
 }
 
 pub enum Reply<'a> {
@@ -122,6 +123,7 @@ impl Request {
             5 => Request::Reboot,
 
             8 => Request::DebugAllocator,
+            16 => Request::TraceBoundary { kind: reader.read_u8()?, rid: reader.read_u32()? },
 
             ty => return Err(Error::UnknownPacket(ty))
         })

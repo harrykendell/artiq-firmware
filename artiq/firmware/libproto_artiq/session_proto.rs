@@ -73,6 +73,7 @@ pub enum Request {
 
     LoadKernel(Vec<u8>),
     RunKernel,
+    RunKernelTraced { rid: u32 },
 
     RpcReply { tag: Vec<u8> },
     RpcException {
@@ -124,6 +125,7 @@ impl Request {
 
             5  => Request::LoadKernel(reader.read_bytes()?),
             6  => Request::RunKernel,
+            10 => Request::RunKernelTraced { rid: reader.read_u32()? },
 
             7  => Request::RpcReply {
                 tag: reader.read_bytes()?

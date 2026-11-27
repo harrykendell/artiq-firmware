@@ -22,6 +22,7 @@ class Request(Enum):
     Reboot = 5
 
     DebugAllocator = 8
+    TraceBoundary = 16
 
 
 class Reply(Enum):
@@ -126,6 +127,11 @@ class CommMgmt:
         return self._read_bytes().decode("utf-8")
 
     # External API
+
+    def trace_boundary(self, kind, rid):
+        self._write_header(Request.TraceBoundary)
+        self._write(struct.pack(self.endian + "BI", kind, rid))
+        self._read_expect(Reply.Success)
 
     def get_log(self):
         self._write_header(Request.GetLog)

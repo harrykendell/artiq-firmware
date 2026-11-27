@@ -20,6 +20,7 @@ class Request(Enum):
 
     LoadKernel = 5
     RunKernel = 6
+    RunKernelTraced = 10
 
     RPCReply = 7
     RPCException = 8
@@ -403,6 +404,11 @@ class CommKernel:
         self._write_empty(Request.RunKernel)
         self._flush()
         logger.debug("running kernel")
+
+    def run_traced(self, rid):
+        self._write_header(Request.RunKernelTraced)
+        self._write(struct.pack(self.endian + "I", rid))
+        self._flush()
 
     _rpc_sentinel = object()
 

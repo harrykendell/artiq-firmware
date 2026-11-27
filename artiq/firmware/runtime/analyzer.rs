@@ -1,7 +1,7 @@
 // Laboratory standalone Kasli: continuous telemetry only.
 // The historical destructive analyser is retained in the qualified v1 tag,
 // not as an alternate runtime mode.
-use board_misoc::csr;
+use board_misoc::{csr, clock};
 use sched::Io;
 
 #[cfg(any(has_drtio, not(rtio_analyzer_telemetry = "1")))]
@@ -30,6 +30,27 @@ fn arm() {
         csr::rtio_analyzer::dma_last_address_write(last_addr as u64);
         csr::rtio_analyzer::dma_reset_write(1);
         csr::rtio_analyzer::enable_write(1);
+    }
+}
+
+// A marker is acknowledged only if the analyser FIFO accepted it. This
+// does not guarantee delivery: ring/encoder loss is still tracked. No yield
+// between CSR writes, so management and kernel calls cannot interleave.
+pub fn marker(kind: u8, context: u64) -> bool {
+    unsafe {
+        let expected = csr::rtio_analyzer::trace_marker_sequence_read().wrapping_add(1);
+        csr::rtio_analyzer::trace_marker_kind_write(kind);
+        csr::rtio_analyzer::trace_marker_context_write(context);
+        csr::rtio_analyzer::trace_marker_write(1);
+        let start = clock::get_us();
+        loop {
+            if csr::rtio_analyzer::trace_marker_completed_read() == expected {
+                return csr::rtio_analyzer::trace_marker_result_read() == 1;
+            }
+            if clock::get_us() - start >= 100 {
+                return false;
+            }
+        }
     }
 }
 

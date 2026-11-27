@@ -113,6 +113,13 @@ fn worker(io: &Io, stream: &mut TcpStream) -> Result<(), Error<SchedError>> {
 
             Request::DebugAllocator =>
                 unsafe { println!("{}", ::ALLOC) },
+            Request::TraceBoundary { kind, rid } => {
+                if kind >= 1 && kind <= 5 && ::analyzer::marker(kind, rid as u64) {
+                    Reply::Success.write_to(stream)?;
+                } else {
+                    Reply::Error.write_to(stream)?;
+                }
+            },
         };
     }
 }

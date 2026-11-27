@@ -131,7 +131,8 @@ macro_rules! unexpected {
 struct Congress {
     cache: Cache,
     dma_manager: DmaManager,
-    finished_cleanly: Cell<bool>
+    finished_cleanly: Cell<bool>,
+    trace_kernel_sequence: u32,
 }
 
 impl Congress {
@@ -139,7 +140,8 @@ impl Congress {
         Congress {
             cache: Cache::new(),
             dma_manager: DmaManager::new(),
-            finished_cleanly: Cell::new(true)
+            finished_cleanly: Cell::new(true),
+            trace_kernel_sequence: 0,
         }
     }
 }
@@ -157,7 +159,8 @@ enum KernelState {
 struct Session<'a> {
     congress: &'a mut Congress,
     kernel_state: KernelState,
-    log_buffer: String
+    log_buffer: String,
+    trace_kernel_context: Option<u64>,
 }
 
 impl<'a> Session<'a> {
@@ -165,7 +168,16 @@ impl<'a> Session<'a> {
         Session {
             congress: congress,
             kernel_state: KernelState::Absent,
-            log_buffer: String::new()
+            log_buffer: String::new(),
+            trace_kernel_context: None,
+        }
+    }
+
+    fn trace_kernel_end(&mut self, kind: u8) {
+        if let Some(context) = self.trace_kernel_context.take() {
+            if !::analyzer::marker(kind, context) {
+                warn!("RTIO trace kernel boundary {} lost", kind);
+            }
         }
     }
 
@@ -189,6 +201,7 @@ impl<'a> Session<'a> {
 impl<'a> Drop for Session<'a> {
     fn drop(&mut self) {
         unsafe { kernel::stop() }
+        self.trace_kernel_end(9);
     }
 }
 
@@ -388,6 +401,23 @@ fn process_host_message(io: &Io, _aux_mutex: &Mutex, _ddma_mutex: &Mutex, _subke
                 Ok(()) => (),
                 Err(_) => host_write(stream, host::Reply::KernelStartupFailed)?
             },
+        host::Request::RunKernelTraced { rid } => {
+            if session.kernel_state != KernelState::Loaded {
+                host_write(stream, host::Reply::KernelStartupFailed)?;
+            } else {
+                session.congress.trace_kernel_sequence =
+                    session.congress.trace_kernel_sequence.wrapping_add(1);
+                let context = ((session.congress.trace_kernel_sequence as u64) << 32) | rid as u64;
+                session.trace_kernel_context = Some(context);
+                if !::analyzer::marker(6, context) {
+                    warn!("RTIO trace kernel start lost");
+                }
+                if kern_run(session).is_err() {
+                    session.trace_kernel_end(9);
+                    host_write(stream, host::Reply::KernelStartupFailed)?;
+                }
+            }
+        },
 
         host::Request::RpcReply { tag } => {
             if session.kernel_state != KernelState::RpcWait {
@@ -618,6 +648,7 @@ fn process_kern_message(io: &Io, aux_mutex: &Mutex,
 
             &kern::RunFinished => {
                 unsafe { kernel::stop() }
+                session.trace_kernel_end(7);
                 session.kernel_state = KernelState::Absent;
                 unsafe { session.congress.cache.unborrow() }
                 #[cfg(has_drtio)]
@@ -637,6 +668,7 @@ fn process_kern_message(io: &Io, aux_mutex: &Mutex,
                 backtrace
             } => {
                 unsafe { kernel::stop() }
+                session.trace_kernel_end(8);
                 session.kernel_state = KernelState::Absent;
                 unsafe { session.congress.cache.unborrow() }
                 #[cfg(has_drtio)]

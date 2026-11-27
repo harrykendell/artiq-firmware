@@ -157,7 +157,13 @@ class Core:
             self.comm.check_system_info()
             self.first_run = False
         self.comm.load(kernel_library)
-        self.comm.run()
+        scheduler = getattr(self.dmgr, "virtual_devices", {}).get("scheduler")
+        trace = getattr(scheduler, "rtio_trace", None)
+        if (trace is not None and trace.active and hasattr(self.comm, "run_traced")
+                and self.comm.host == trace.host):
+            self.comm.run_traced(trace.rid)
+        else:
+            self.comm.run()
         self.comm.serve(embedding_map, symbolizer, demangler)
 
     def run(self, function, args, kwargs):
