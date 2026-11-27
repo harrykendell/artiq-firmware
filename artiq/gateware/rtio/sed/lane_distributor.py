@@ -142,6 +142,18 @@ class LaneDistributor(Module):
             ),
             Array(lio.we for lio in self.output)[use_lanen].eq(do_write)
         ]
+        # Passive trace taps. No diagnostic state participates in the
+        # selection, FIFO write enable or CRI status paths.
+        self.trace_lane = use_lanen
+        self.trace_write = do_write
+        self.trace_underflow = do_underflow
+        self.trace_sequence_error = do_sequence_error
+        self.trace_quash = quash
+        self.trace_spread = force_laneB
+        self.trace_writable = Signal()
+        self.comb += self.trace_writable.eq(
+            Array(lio.writable for lio in self.output)[use_lanen])
+
         compensated_timestamp = Signal(64)
         self.comb += compensated_timestamp.eq(self.cri.o_timestamp + (compensation << glbl_fine_ts_width))
         self.sync += [

@@ -57,7 +57,8 @@ class StandaloneBase(MiniSoC, AMPSoC):
     }
     mem_map.update(MiniSoC.mem_map)
 
-    def __init__(self, gateware_identifier_str=None, with_wrpll=False, hw_rev="v2.0", **kwargs):
+    def __init__(self, gateware_identifier_str=None, with_wrpll=False, hw_rev="v2.0", analyzer_telemetry=False, **kwargs):
+        self.analyzer_telemetry = analyzer_telemetry
         if hw_rev in ("v1.0", "v1.1"):
             cpu_bus_width = 32
         else:
@@ -150,8 +151,16 @@ class StandaloneBase(MiniSoC, AMPSoC):
             self.submodules.rtio_moninj = rtio.MonInj(rtio_channels)
             self.csr_devices.append("rtio_moninj")
 
+        telemetry = None
+        if self.analyzer_telemetry:
+            from artiq.gateware.rtio.analyzer import AnalyzerTelemetry
+            self.submodules.analyzer_telemetry_taps = telemetry = AnalyzerTelemetry(
+                self.rtio_core.trace_sed, self.rtio_core.trace_reset,
+                self.cri_con.switch.selected.storage)
+            self.config["RTIO_ANALYZER_TELEMETRY"] = 1
         self.submodules.rtio_analyzer = rtio.Analyzer(self.rtio_tsc, self.rtio_core.cri,
-                                                      self.get_native_sdram_if(), cpu_dw=self.cpu_dw)
+                                                      self.get_native_sdram_if(), cpu_dw=self.cpu_dw,
+                                                      telemetry=telemetry)
         self.csr_devices.append("rtio_analyzer")
 
 
@@ -823,6 +832,8 @@ def main():
                         help="JSON system description file")
     parser.add_argument("--gateware-identifier-str", default=None,
                         help="Override ROM identifier")
+    parser.add_argument("--analyzer-telemetry", action="store_true",
+                        help="Enable extended passive analyser telemetry (standalone only)")
     args = parser.parse_args()
     description = jsondesc.load(args.description)
 
@@ -849,7 +860,12 @@ def main():
     if description["enable_wrpll"] and description["hw_rev"] in ["v1.0", "v1.1"]:
         raise ValueError("Kasli {} does not support WRPLL".format(description["hw_rev"])) 
 
-    soc = cls(description, gateware_identifier_str=args.gateware_identifier_str, **soc_kasli_argdict(args))
+    if args.analyzer_telemetry and cls is not GenericStandalone:
+        parser.error("extended analyser telemetry currently supports standalone only")
+    kwargs = soc_kasli_argdict(args)
+    if cls is GenericStandalone:
+        kwargs["analyzer_telemetry"] = args.analyzer_telemetry
+    soc = cls(description, gateware_identifier_str=args.gateware_identifier_str, **kwargs)
     args.variant = description["variant"]
     build_artiq_soc(soc, builder_argdict(args))
 

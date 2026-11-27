@@ -40,6 +40,8 @@ class FIFOs(Module):
                 fifo.re.eq(output.re)
             ]
 
+        self.trace_levels = [fifo.level for fifo in fifos]
+
         if report_buffer_space:
             def compute_max(elts):
                 l = len(elts)

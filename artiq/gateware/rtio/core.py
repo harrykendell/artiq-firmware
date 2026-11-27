@@ -66,6 +66,9 @@ class Core(Module, AutoCSR):
             lane_count=lane_count, fifo_depth=fifo_depth,
             interface=self.cri))
         self.submodules += outputs
+        # Expose read-only taps to the optional standalone analyser.
+        self.trace_sed = outputs
+        self.trace_reset = cmd_reset
         self.comb += outputs.coarse_timestamp.eq(tsc.coarse_ts)
         self.sync += outputs.minimum_coarse_timestamp.eq(tsc.coarse_ts + 12)
         self.specials += MultiReg(self.sed_spread_enable.storage, outputs.enable_spread, "rio")

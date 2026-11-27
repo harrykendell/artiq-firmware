@@ -8,7 +8,7 @@ from artiq.gateware.rtio.cri import commands as cri_commands
 from artiq.coredevice.comm_analyzer import MessageType, ExceptionType
 
 
-__all__ = ["Analyzer"]
+__all__ = ["Analyzer", "AnalyzerTelemetry"]
 
 
 input_output_layout = [
@@ -43,12 +43,64 @@ assert layout_len(exception_layout) == message_len
 assert layout_len(stopped_layout) == message_len
 
 
+# Versioned metadata in the otherwise unused output-address bits.
+# Keep the 8-bit physical address and 24-bit CRI channel intact.
+TRACE_MAGIC = 0b101101
+TRACE_DIAGNOSTIC = 0x70
+TRACE_ACCEPTED = 1
+TRACE_SEQUENCE = 2
+TRACE_UNDERFLOW = 3
+TRACE_QUASHED = 4
+TRACE_FIFO_REJECTED = 5
+TRACE_RESET = 6
+
+
+class AnalyzerTelemetry(Module):
+    """Read-only standalone Kasli trace interface, in the CRI clock domain."""
+    def __init__(self, sed, reset, initiator):
+        lane = sed.lane_dist
+        self.metadata = Signal(24)
+        self.reset = reset
+        self.collision = sed.collision
+        self.collision_channel = sed.collision_channel
+        self.busy = sed.busy
+        self.busy_channel = sed.busy_channel
+        self.reset_generation = Signal(32)
+        selected_lane = Signal(5)
+        level = Signal(8)
+        outcome = Signal(3)
+        source = Signal()
+        # The current SED supports up to 32 lanes, occupancy up to depth+1.
+        assert len(sed.fifos.trace_levels) <= 32
+        assert max(len(x) for x in sed.fifos.trace_levels) <= 8
+        self.comb += [
+            selected_lane.eq(lane.trace_lane),
+            level.eq(Array(sed.fifos.trace_levels)[lane.trace_lane]),
+            source.eq(initiator != 0),
+            outcome.eq(0),
+            If(reset, outcome.eq(TRACE_RESET)
+            ).Elif(lane.trace_quash, outcome.eq(TRACE_QUASHED)
+            ).Elif(lane.trace_underflow, outcome.eq(TRACE_UNDERFLOW)
+            ).Elif(lane.trace_sequence_error, outcome.eq(TRACE_SEQUENCE)
+            ).Elif(lane.trace_write,
+                If(lane.trace_writable, outcome.eq(TRACE_ACCEPTED)
+                ).Else(outcome.eq(TRACE_FIFO_REJECTED))
+            ),
+            self.metadata.eq(Cat(selected_lane, outcome, source,
+                lane.trace_spread, level, Constant(TRACE_MAGIC, 6)))
+        ]
+        self.sync += If(reset, self.reset_generation.eq(self.reset_generation + 1))
+
+
 class MessageEncoder(Module, AutoCSR):
-    def __init__(self, tsc, cri, enable):
+    def __init__(self, tsc, cri, enable, telemetry=None, trace_enable=None):
         self.source = stream.Endpoint([("data", message_len)])
 
         self.overflow = CSRStatus()
         self.overflow_reset = CSR()
+
+        if trace_enable is None:
+            trace_enable = Constant(0, 1)
 
         # # #
 
@@ -62,6 +114,11 @@ class MessageEncoder(Module, AutoCSR):
                 If(~cri.i_status[0], read_done.eq(1)),
                 If(cri.i_status[1], read_overflow.eq(1))
             )
+
+        read_start = Signal(64)
+        if telemetry is not None:
+            self.sync += If(cri.cmd == cri_commands["read"],
+                            read_start.eq(tsc.full_ts_cri))
 
         input_output_stb = Signal()
         input_output = Record(input_output_layout)
@@ -81,6 +138,18 @@ class MessageEncoder(Module, AutoCSR):
             input_output_stb.eq((cri.cmd == cri_commands["write"]) | read_done)
         ]
 
+        if telemetry is not None:
+            self.comb += If(trace_enable,
+                If(cri.cmd == cri_commands["write"],
+                    input_output.address_padding.eq(Cat(cri.o_address, telemetry.metadata))
+                ).Else(
+                    # Input data is 32 bits. In extended records the remaining
+                    # 64 bits preserve the exact CRI read request counter.
+                    input_output.address_padding.eq(read_start[:32]),
+                    input_output.data.eq(Cat(cri.i_data, read_start[32:]))
+                )
+            )
+
         exception_stb = Signal()
         exception = Record(exception_layout)
         self.comb += [
@@ -91,7 +160,7 @@ class MessageEncoder(Module, AutoCSR):
         just_written = Signal()
         self.sync += just_written.eq(cri.cmd == cri_commands["write"])
         self.comb += [
-            If(just_written & cri.o_status[1],
+            If(just_written & cri.o_status[1] & ~trace_enable,
                 exception_stb.eq(1),
                 exception.exception_type.eq(ExceptionType.o_underflow.value)
             ),
@@ -100,6 +169,37 @@ class MessageEncoder(Module, AutoCSR):
                 exception.exception_type.eq(ExceptionType.i_overflow.value)
             )
         ]
+
+        # Sparse, combined diagnostic record: detection counter plus flags
+        # and independent collision/busy/timeout channel numbers. This
+        # captures the hardware's existing error signals, not physical
+        # completion of every scheduled event.
+        diagnostic = Record(exception_layout)
+        diagnostic_stb = Signal()
+        if telemetry is not None:
+            timeout = Signal()
+            flags = Signal(8)
+            collision_channel = Signal(16)
+            busy_channel = Signal(16)
+            timeout_channel = Signal(16)
+            self.comb += [
+                timeout.eq(read_wait_event_r & ~read_wait_event
+                           & cri.i_status[0] & ~cri.i_status[1] & ~cri.i_status[3]),
+                flags.eq(Cat(telemetry.reset, telemetry.collision, telemetry.busy, timeout)),
+                collision_channel.eq(telemetry.collision_channel),
+                busy_channel.eq(telemetry.busy_channel),
+                timeout_channel.eq(cri.chan_sel[:16]),
+                diagnostic_stb.eq(trace_enable & (flags != 0)),
+                diagnostic.message_type.eq(MessageType.exception.value),
+                diagnostic.channel.eq(0),
+                diagnostic.rtio_counter.eq(tsc.full_ts_cri),
+                diagnostic.exception_type.eq(TRACE_DIAGNOSTIC),
+                diagnostic.padding0.eq(Mux(timeout, read_start, 0)),
+                diagnostic.padding1.eq(Cat(flags,
+                    Mux(telemetry.collision, collision_channel, 0),
+                    Mux(telemetry.busy, busy_channel, 0),
+                    Mux(timeout, timeout_channel, 0)))
+            ]
 
         stopped = Record(stopped_layout)
         self.comb += [
@@ -114,14 +214,18 @@ class MessageEncoder(Module, AutoCSR):
             If(~enable & enable_r, stopping.eq(1)),
 
             If(~stopping,
-                If(exception_stb,
-                    self.source.data.eq(exception.raw_bits())
-                ).Else(
+                If(trace_enable & input_output_stb,
                     self.source.data.eq(input_output.raw_bits())
+                ).Elif(exception_stb,
+                    self.source.data.eq(exception.raw_bits())
+                ).Elif(input_output_stb,
+                    self.source.data.eq(input_output.raw_bits())
+                ).Else(
+                    self.source.data.eq(diagnostic.raw_bits())
                 ),
                 self.source.eop.eq(0),
                 self.source.stb.eq(enable &
-                                  (input_output_stb | exception_stb)),
+                                  (input_output_stb | exception_stb | diagnostic_stb)),
 
                 If(self.overflow_reset.re, self.overflow.status.eq(0)),
                 If(self.source.stb & ~self.source.ack,
@@ -134,6 +238,35 @@ class MessageEncoder(Module, AutoCSR):
                 If(self.source.ack, stopping.eq(0))
             )
         ]
+
+
+        if telemetry is not None:
+            self.trace_generated = Signal(32)
+            self.trace_enqueued = Signal(32)
+            self.trace_dropped = Signal(32)
+            candidates = Signal(3)
+            outgoing = Signal()
+            accepted = Signal()
+            lost = Signal()
+            suppressed = Signal(3)
+            self.comb += [
+                candidates.eq((cri.cmd == cri_commands["write"]) + read_done
+                              + exception_stb + diagnostic_stb),
+                outgoing.eq(self.source.stb & ~self.source.eop),
+                accepted.eq(outgoing & self.source.ack),
+                lost.eq(outgoing & ~self.source.ack),
+                suppressed.eq(Mux(candidates > 0, candidates - 1, 0))
+            ]
+            self.sync += If(trace_enable,
+                If(enable & ~stopping,
+                    self.trace_generated.eq(self.trace_generated + candidates),
+                    self.trace_dropped.eq(self.trace_dropped + suppressed + lost),
+                    If(suppressed != 0, self.overflow.status.eq(1))
+                ).Elif(lost,
+                    self.trace_dropped.eq(self.trace_dropped + 1)
+                ),
+                If(accepted, self.trace_enqueued.eq(self.trace_enqueued + 1))
+            )
 
 
 class DMAWriter(Module, AutoCSR):
@@ -194,19 +327,49 @@ class DMAWriter(Module, AutoCSR):
 
 
 class Analyzer(Module, AutoCSR):
-    def __init__(self, tsc, cri, membus, fifo_depth=128, cpu_dw=32):
+    def __init__(self, tsc, cri, membus, fifo_depth=128, cpu_dw=32, telemetry=None):
         # shutdown procedure: set enable to 0, wait until busy=0
         self.enable = CSRStorage()
         self.busy = CSRStatus()
 
+        trace_enable = Signal() if telemetry is not None else None
         self.submodules.message_encoder = MessageEncoder(
-            tsc, cri, self.enable.storage)
+            tsc, cri, self.enable.storage, telemetry, trace_enable)
         self.submodules.fifo = stream.SyncFIFO(
             [("data", message_len)], fifo_depth, True)
         self.submodules.converter = stream.Converter(
             message_len, len(membus.dat_w), reverse=True,
             report_valid_token_count=True)
         self.submodules.dma = DMAWriter(membus, cpu_dw)
+
+        if telemetry is not None:
+            # Append CSRs AFTER the original encoder and DMA CSRs, preserving
+            # every existing address. Latch a coherent snapshot in one cycle.
+            self.trace_enable = CSRStorage()
+            self.trace_latch = CSR()
+            self.trace_committed = CSRStatus(64)
+            self.trace_generated = CSRStatus(32)
+            self.trace_enqueued = CSRStatus(32)
+            self.trace_dropped = CSRStatus(32)
+            self.trace_fifo_high_water = CSRStatus(8)
+            self.trace_reset_generation = CSRStatus(32)
+            self.trace_counter = CSRStatus(64)
+            fifo_level = self.fifo.fifo.level
+            high_water = Signal(8)
+            self.comb += trace_enable.eq(self.trace_enable.storage)
+            self.sync += [
+                If(trace_enable & (fifo_level > high_water),
+                    high_water.eq(fifo_level)),
+                If(self.trace_latch.re,
+                    self.trace_committed.status.eq(self.dma.byte_count.status),
+                    self.trace_generated.status.eq(self.message_encoder.trace_generated),
+                    self.trace_enqueued.status.eq(self.message_encoder.trace_enqueued),
+                    self.trace_dropped.status.eq(self.message_encoder.trace_dropped),
+                    self.trace_fifo_high_water.status.eq(high_water),
+                    self.trace_reset_generation.status.eq(telemetry.reset_generation),
+                    self.trace_counter.status.eq(tsc.full_ts_cri)
+                )
+            ]
 
         enable_r = Signal()
         self.sync += [
