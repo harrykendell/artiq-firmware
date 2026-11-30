@@ -253,6 +253,37 @@ class _RPCExceptions(EnvExperiment):
             self.success = True
 
 
+class _RPCExceptionAsync(EnvExperiment):
+    def build(self):
+        self.setattr_device("core")
+        self.trace = []
+
+    @rpc
+    def fail(self):
+        raise _MyException("host RPC failure")
+
+    @rpc(flags={"async"})
+    def record_async(self, value):
+        self.trace.append(value)
+
+    @rpc
+    def barrier(self):
+        self.trace.append(3)
+
+    @kernel
+    def run(self):
+        self.record_async(0)
+        try:
+            try:
+                self.fail()
+            except _MyException:
+                # Must be the first RPC after catching the host exception.
+                self.record_async(1)
+        finally:
+            self.record_async(2)
+        self.barrier()
+
+
 class _Keywords(EnvExperiment):
     def build(self, value, output):
         self.setattr_device("core")
@@ -322,6 +353,10 @@ class HostVsDeviceCase(ExperimentCase):
                 f(_RPCExceptions, catch=False)
             uut = self.execute(_RPCExceptions, catch=True)
             self.assertTrue(uut.success)
+
+    def test_rpc_exception_followed_by_async_rpc(self):
+        uut = self.execute(_RPCExceptionAsync)
+        self.assertEqual(uut.trace, [0, 1, 2, 3])
 
     def test_keywords(self):
         for f in self.execute, _run_on_host:

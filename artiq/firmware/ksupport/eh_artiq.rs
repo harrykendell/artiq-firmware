@@ -40,6 +40,69 @@ const EXCEPTION_CLASS: uw::_Unwind_Exception_Class = 0x4d_4c_42_53_41_52_54_51; 
 const MAX_INFLIGHT_EXCEPTIONS: usize = 10;
 const MAX_BACKTRACE_SIZE: usize = 128;
 
+// Satellite exception text can be borrowed from a temporary packet. Preserve
+// it in the kernel until the exception slot is released. Host-side string keys
+// are opaque identifiers and must not be dereferenced.
+#[derive(Copy, Clone)]
+struct RemoteExceptionText {
+    message: [u8; 4096],
+    file: [u8; 1024],
+    function: [u8; 1024],
+}
+
+const EMPTY_REMOTE_TEXT: RemoteExceptionText = RemoteExceptionText {
+    message: [0; 4096], file: [0; 1024], function: [0; 1024]
+};
+static mut REMOTE_EXCEPTION_TEXT: [RemoteExceptionText; MAX_INFLIGHT_EXCEPTIONS] =
+    [EMPTY_REMOTE_TEXT; MAX_INFLIGHT_EXCEPTIONS];
+
+unsafe fn copy_remote_text(text: cslice::CSlice<u8>, dest: &mut [u8])
+                           -> cslice::CSlice<'static, u8> {
+    if text.len() == usize::MAX {
+        return cslice::CSlice::new(text.as_ptr(), usize::MAX);
+    }
+    if text.len() == 0 {
+        return cslice::CSlice::new(dest.as_ptr(), 0);
+    }
+    let bytes = core::slice::from_raw_parts(text.as_ptr(), text.len());
+    let suffix = b"... (truncated)";
+    let len = if bytes.len() <= dest.len() {
+        dest[..bytes.len()].copy_from_slice(bytes);
+        bytes.len()
+    } else {
+        let mut end = dest.len() - suffix.len();
+        // Do not split a UTF-8 code point in a valid remote string.
+        while end > 0 && bytes[end] & 0xc0 == 0x80 {
+            end -= 1;
+        }
+        dest[..end].copy_from_slice(&bytes[..end]);
+        dest[end..end + suffix.len()].copy_from_slice(suffix);
+        end + suffix.len()
+    };
+    cslice::CSlice::new(dest.as_ptr(), len)
+}
+
+// Stage remote text before mailbox acknowledgement. The next raise uses the
+// same first free slot; no other kernel code runs between staging and raising.
+pub unsafe fn copy_remote_exception(exception: &Exception) -> Exception<'static> {
+    let (message, file, function) =
+        if let Some(index) = EXCEPTION_BUFFER.exceptions[..MAX_INFLIGHT_EXCEPTIONS]
+            .iter().position(|slot| slot.is_none()) {
+            let text = &mut REMOTE_EXCEPTION_TEXT[index];
+            (copy_remote_text(exception.message, &mut text.message),
+             copy_remote_text(exception.file, &mut text.file),
+             copy_remote_text(exception.function, &mut text.function))
+        } else {
+            // raise() will report its existing nested-exception limit.
+            ("too many nested exceptions".as_c_slice(), "".as_c_slice(), "".as_c_slice())
+        };
+    Exception {
+        id: exception.id, file: file, line: exception.line,
+        column: exception.column, function: function, message: message,
+        param: exception.param
+    }
+}
+
 struct ExceptionBuffer {
     // we need n _Unwind_Exception, because each will have their own private data
     uw_exceptions: [uw::_Unwind_Exception; MAX_INFLIGHT_EXCEPTIONS],

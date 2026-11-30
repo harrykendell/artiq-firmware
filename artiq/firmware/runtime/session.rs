@@ -732,7 +732,7 @@ fn process_kern_message(io: &Io, aux_mutex: &Mutex,
                 kern_acknowledge()
             }
             #[cfg(has_drtio)]
-            &kern::SubkernelMsgRecvRequest { id, timeout, tags } => {
+            &kern::SubkernelMsgRecvRequest { id, timeout, tags, min, max } => {
                 let message_received = subkernel::message_await(io, subkernel_mutex, id as u32, timeout);
                 if let Err(SubkernelError::SubkernelFinished) = message_received {
                     let res = subkernel::retrieve_finish_status(io, aux_mutex, ddma_mutex, subkernel_mutex,
@@ -755,7 +755,9 @@ fn process_kern_message(io: &Io, aux_mutex: &Mutex,
                     }
                 } else {
                     let message = match message_received {
-                        Ok(ref message) => kern::SubkernelMsgRecvReply { count: message.count },
+                        Ok(ref message) if message.count >= min && message.count <= max =>
+                            kern::SubkernelMsgRecvReply { count: message.count },
+                        Ok(_) => kern::SubkernelError(kern::SubkernelStatus::IncorrectArgumentCount),
                         Err(SubkernelError::Timeout) => kern::SubkernelError(kern::SubkernelStatus::Timeout),
                         Err(SubkernelError::IncorrectState) => kern::SubkernelError(kern::SubkernelStatus::IncorrectState),
                         Err(SubkernelError::SubkernelFinished) => unreachable!(), // taken care of above
@@ -763,6 +765,9 @@ fn process_kern_message(io: &Io, aux_mutex: &Mutex,
                     };
                     kern_send(io, &message)?;
                     if let Ok(message) = message_received {
+                        if message.count < min || message.count > max || message.count == 0 {
+                            return Ok(false);
+                        }
                         // receive code almost identical to RPC recv, except we are not reading from a stream
                         let mut reader = Cursor::new(message.data);
                         let mut current_tags = tags;

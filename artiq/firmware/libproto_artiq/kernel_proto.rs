@@ -17,6 +17,7 @@ pub enum SubkernelStatus<'a> {
     CommLost,
     Exception(eh::eh_artiq::Exception<'a>),
     OtherError,
+    IncorrectArgumentCount,
 }
 
 #[derive(Debug)]
@@ -108,7 +109,7 @@ pub enum Message<'a> {
     SubkernelAwaitFinishRequest { id: u32, timeout: i64 },
     SubkernelAwaitFinishReply,
     SubkernelMsgSend { id: u32, destination: Option<u8>, count: u8, tag: &'a [u8], data: *const *const () },
-    SubkernelMsgRecvRequest { id: i32, timeout: i64, tags: &'a [u8] },
+    SubkernelMsgRecvRequest { id: i32, timeout: i64, tags: &'a [u8], min: u8, max: u8 },
     SubkernelMsgRecvReply { count: u8 },
     SubkernelError(SubkernelStatus<'a>),
 

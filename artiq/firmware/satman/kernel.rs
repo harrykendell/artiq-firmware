@@ -62,7 +62,7 @@ enum KernelState {
     Absent,
     Loaded,
     Running,
-    MsgAwait { id: u32, max_time: i64, tags: Vec<u8> },
+    MsgAwait { id: u32, max_time: i64, tags: Vec<u8>, min: u8, max: u8 },
     MsgSending,
     SubkernelAwaitLoad,
     SubkernelAwaitFinish { max_time: i64, id: u32 },
@@ -575,17 +575,23 @@ impl Manager {
 
     fn process_external_messages(&mut self, router: &mut Router, routing_table: &RoutingTable, rank: u8, self_destination: u8) -> Result<(), Error> {
         match &self.session.kernel_state {
-            KernelState::MsgAwait { id, max_time, tags } => {
+            KernelState::MsgAwait { id, max_time, tags, min, max } => {
                 if *max_time > 0 && clock::get_ms() > *max_time as u64 {
                     kern_send(&kern::SubkernelError(kern::SubkernelStatus::Timeout))?;
                     self.session.kernel_state = KernelState::Running;
                     return Ok(())
                 }
                 if let Some(message) = self.session.messages.get_incoming(*id) {
+                    let valid = message.count >= *min && message.count <= *max;
+                    if !valid {
+                        kern_send(&kern::SubkernelError(kern::SubkernelStatus::IncorrectArgumentCount))?;
+                        self.session.kernel_state = KernelState::Running;
+                        return Ok(());
+                    }
                     kern_send(&kern::SubkernelMsgRecvReply { count: message.count })?;
                     let tags = tags.clone();
                     self.session.kernel_state = KernelState::Running;
-                    pass_message_to_kernel(&message, &tags)
+                    if message.count == 0 { Ok(()) } else { pass_message_to_kernel(&message, &tags) }
                 } else {
                     let id = *id;
                     self.check_finished_kernels(id, router, routing_table, rank, self_destination);
@@ -819,13 +825,13 @@ impl Manager {
                     Ok(())
                 }
 
-                &kern::SubkernelMsgRecvRequest { id, timeout, tags } => {
+                &kern::SubkernelMsgRecvRequest { id, timeout, tags, min, max } => {
                     // negative timeout value means no timeout
                     let max_time = if timeout > 0 { clock::get_ms() as i64 + timeout } else { timeout };
                     // ID equal to -1 indicates wildcard for receiving arguments
                     let id = if id == -1 { self.current_id } else { id as u32 };
                     self.session.kernel_state = KernelState::MsgAwait { 
-                        id, max_time, tags: tags.to_vec() };
+                        id, max_time, tags: tags.to_vec(), min, max };
                     Ok(())
                 },
 

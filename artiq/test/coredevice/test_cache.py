@@ -22,6 +22,23 @@ class _Cache(EnvExperiment):
         self.get(key)
         self.put(key, value)
 
+    @rpc(flags={"async"})
+    def record_recovery(self):
+        self.recovered = True
+
+    @rpc
+    def barrier(self):
+        pass
+
+    @kernel
+    def get_put_and_recover(self, key, value):
+        try:
+            self.get(key)
+            self.put(key, value)
+        except CacheError:
+            self.record_recovery()
+        self.barrier()
+
 
 class CacheTest(ExperimentCase):
     def test_get_empty(self):
@@ -46,3 +63,13 @@ class CacheTest(ExperimentCase):
         exp.put("x4", [1, 2, 3])
         with self.assertRaises(CacheError):
             exp.get_put("x4", [])
+
+    def test_borrow_error_followed_by_async_rpc(self):
+        exp = self.create(_Cache)
+        if exp.core.target_cls == CortexA9Target:
+            self.skipTest("Zynq port memory management does not need CacheError")
+        exp.recovered = False
+        exp.put("x5", [1, 2, 3])
+        exp.get_put_and_recover("x5", [4])
+        self.assertTrue(exp.recovered)
+        self.assertEqual(exp.get("x5"), [1, 2, 3])

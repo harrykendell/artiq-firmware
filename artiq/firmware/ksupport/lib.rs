@@ -29,6 +29,8 @@ fn send(request: &Message) {
     while !mailbox::acknowledged() {}
 }
 
+// Receive callbacks must return normally: raising skips the acknowledgement.
+// Copy any reply data needed after acknowledgement, then raise outside recv.
 fn recv<R, F: FnOnce(&Message) -> R>(f: F) -> R {
     let mut msg_ptr = 0;
     while msg_ptr == 0 { msg_ptr = mailbox::receive(); }
@@ -179,23 +181,16 @@ extern fn rpc_send_async(service: u32, tag: &CSlice<u8>, data: *const *const ())
 /// If the RPC call resulted in an exception, it is reconstructed and raised.
 extern "C-unwind" fn rpc_recv(slot: *mut ()) -> usize {
     send(&RpcRecvRequest(slot));
-    recv!(&RpcRecvReply(ref result) => {
-        match result {
-            &Ok(alloc_size) => alloc_size,
-            &Err(ref exception) =>
-            unsafe {
-                eh_artiq::raise(&eh_artiq::Exception {
-                    id:       exception.id,
-                    file:     exception.file,
-                    line:     exception.line,
-                    column:   exception.column,
-                    function: exception.function,
-                    message:  exception.message,
-                    param:    exception.param
-                })
-            }
-        }
-    })
+    // Copy the reply before acknowledgement. Host-side string keys remain
+    // opaque; remote string data, if present, must outlive the mailbox reply.
+    let result = recv!(&RpcRecvReply(ref result) => match result {
+        &Ok(size) => Ok(size),
+        &Err(ref exception) => Err(unsafe { eh_artiq::copy_remote_exception(exception) })
+    });
+    match result {
+        Ok(alloc_size) => alloc_size,
+        Err(exception) => unsafe { eh_artiq::raise(&exception) }
+    }
 }
 
 fn terminate(exceptions: &'static [Option<eh_artiq::Exception<'static>>],
@@ -223,11 +218,10 @@ extern "C-unwind" fn cache_put(key: &CSlice<u8>, list: &CSlice<i32>) {
         key:   str::from_utf8(key.as_ref()).unwrap(),
         value: list.as_ref()
     });
-    recv!(&CachePutReply { succeeded } => {
-        if !succeeded {
-            raise!("CacheError", "cannot put into a busy cache row")
-        }
-    })
+    let succeeded = recv!(&CachePutReply { succeeded } => succeeded);
+    if !succeeded {
+        raise!("CacheError", "cannot put into a busy cache row")
+    }
 }
 
 const DMA_BUFFER_SIZE: usize = 64 * 1024;
@@ -430,22 +424,7 @@ extern "C-unwind" fn dma_playback(timestamp: i64, ptr: i32, _uses_ddma: bool) {
     #[cfg(has_drtio)]
     if _uses_ddma {
         send(&DmaAwaitRemoteRequest { id: ptr as i32 });
-        recv!(&DmaAwaitRemoteReply { timeout, error, channel, timestamp } => {
-            if timeout {
-                raise!("DMAError",
-                    "Error running DMA on satellite device, timed out waiting for results");
-            }
-            if error & 1 != 0 {
-                raise!("RTIOUnderflow",
-                    "RTIO underflow at channel {rtio_channel_info:0}, {1} mu",
-                    channel as i64, timestamp as i64, 0);
-            }
-            if error & 2 != 0 {
-                raise!("RTIODestinationUnreachable",
-                    "RTIO destination unreachable, output, at channel {rtio_channel_info:0}, {1} mu",
-                    channel as i64, timestamp as i64, 0);
-            }
-        });
+        await_remote_dma_result();
     }
 }
 
@@ -461,22 +440,29 @@ extern "C-unwind" fn dma_playback(timestamp: i64, ptr: i32, _uses_ddma: bool) {
     // StartRemoteRequest reused as "normal" start request
     send(&DmaStartRemoteRequest { id: ptr as i32, timestamp: timestamp });
     // skip awaitremoterequest - it's a given
-    recv!(&DmaAwaitRemoteReply { timeout, error, channel, timestamp } => {
-        if timeout {
-            raise!("DMAError",
-                "Error running DMA on satellite device, timed out waiting for results");
-        }
-        if error & 1 != 0 {
-            raise!("RTIOUnderflow",
-                "RTIO underflow at channel {rtio_channel_info:0}, {1} mu",
-                channel as i64, timestamp as i64, 0);
-        }
-        if error & 2 != 0 {
-            raise!("RTIODestinationUnreachable",
-                "RTIO destination unreachable, output, at channel {rtio_channel_info:0}, {1} mu",
-                channel as i64, timestamp as i64, 0);
-        }
-    });
+    await_remote_dma_result();
+}
+
+// Both master and satellite DMA replies carry only scalar fields.
+#[cfg(any(has_drtio, all(not(kernel_has_rtio_dma), has_rtio_dma)))]
+fn await_remote_dma_result() {
+    let (timeout, error, channel, timestamp) =
+        recv!(&DmaAwaitRemoteReply { timeout, error, channel, timestamp } =>
+            (timeout, error, channel, timestamp));
+    if timeout {
+        raise!("DMAError",
+            "Error running DMA on satellite device, timed out waiting for results");
+    }
+    if error & 1 != 0 {
+        raise!("RTIOUnderflow",
+            "RTIO underflow at channel {rtio_channel_info:0}, {1} mu",
+            channel as i64, timestamp as i64, 0);
+    }
+    if error & 2 != 0 {
+        raise!("RTIODestinationUnreachable",
+            "RTIO destination unreachable, output, at channel {rtio_channel_info:0}, {1} mu",
+            channel as i64, timestamp as i64, 0);
+    }
 }
 
 
@@ -490,35 +476,57 @@ extern "C-unwind" fn subkernel_load_run(id: u32, destination: u8, run: bool) {
         run: run, 
         timestamp: timestamp,
     });
-    recv!(&SubkernelLoadRunReply { succeeded } => {
-        if !succeeded {
-            raise!("SubkernelError",
-                "Error loading or running the subkernel");
-        }
-    });
+    let succeeded = recv!(&SubkernelLoadRunReply { succeeded } => succeeded);
+    if !succeeded {
+        raise!("SubkernelError",
+            "Error loading or running the subkernel");
+    }
+}
+
+// Copy any satellite-owned exception text before acknowledging its reply.
+fn copy_subkernel_status(status: &SubkernelStatus) -> SubkernelStatus<'static> {
+    match status {
+        SubkernelStatus::IncorrectState => SubkernelStatus::IncorrectState,
+        SubkernelStatus::Timeout => SubkernelStatus::Timeout,
+        SubkernelStatus::CommLost => SubkernelStatus::CommLost,
+        SubkernelStatus::OtherError => SubkernelStatus::OtherError,
+        SubkernelStatus::IncorrectArgumentCount => SubkernelStatus::IncorrectArgumentCount,
+        SubkernelStatus::Exception(e) =>
+            SubkernelStatus::Exception(unsafe { eh_artiq::copy_remote_exception(e) }),
+    }
+}
+
+fn raise_subkernel_status(status: SubkernelStatus) -> ! {
+    match status {
+        SubkernelStatus::IncorrectState => raise!("SubkernelError",
+            "Subkernel not running"),
+        SubkernelStatus::Timeout => raise!("SubkernelError",
+            "Subkernel timed out"),
+        SubkernelStatus::CommLost => raise!("SubkernelError",
+            "Lost communication with satellite"),
+        SubkernelStatus::OtherError => raise!("SubkernelError",
+            "An error occurred during subkernel operation"),
+        SubkernelStatus::IncorrectArgumentCount => raise!("SubkernelError",
+            "Received less or more arguments than expected"),
+        SubkernelStatus::Exception(e) => unsafe { eh_artiq::raise(&e) },
+    }
 }
 
 extern "C-unwind" fn subkernel_await_finish(id: u32, timeout: i64) {
     send(&SubkernelAwaitFinishRequest { id: id, timeout: timeout });
-    recv(move |request| {
-        if let SubkernelAwaitFinishReply = request { }
-        else if let SubkernelError(status) = request {
-            match status {
-                SubkernelStatus::IncorrectState => raise!("SubkernelError",
-                    "Subkernel not running"),
-                SubkernelStatus::Timeout => raise!("SubkernelError",
-                    "Subkernel timed out"),
-                SubkernelStatus::CommLost => raise!("SubkernelError",
-                    "Lost communication with satellite"),
-                SubkernelStatus::OtherError => raise!("SubkernelError",
-                    "An error occurred during subkernel operation"),
-                SubkernelStatus::Exception(e) => unsafe { crate::eh_artiq::raise(e) },
+    let result = recv(move |request| {
+        match request {
+            SubkernelAwaitFinishReply => Ok(()),
+            SubkernelError(status) => Err(copy_subkernel_status(status)),
+            _ => {
+                send(&Log(format_args!("unexpected reply: {:?}\n", request)));
+                loop {}
             }
-        } else {
-            send(&Log(format_args!("unexpected reply: {:?}\n", request)));
-            loop {}
         }
-    })
+    });
+    if let Err(status) = result {
+        raise_subkernel_status(status);
+    }
 }
 
 extern fn subkernel_send_message(id: u32, is_return: bool, destination: u8, 
@@ -533,31 +541,23 @@ extern fn subkernel_send_message(id: u32, is_return: bool, destination: u8,
 }
 
 extern "C-unwind" fn subkernel_await_message(id: i32, timeout: i64, tags: &CSlice<u8>, min: u8, max: u8) -> u8 {
-    send(&SubkernelMsgRecvRequest { id: id, timeout: timeout, tags: tags.as_ref() });
-    recv(move |request| {
-        if let SubkernelMsgRecvReply { count } = request {
-            if count < &min || count > &max {
-                raise!("SubkernelError",
-                    "Received less or more arguments than expected");
+    // Reject an invalid argument count on the communication CPU before it
+    // starts transferring values that the kernel would not receive.
+    send(&SubkernelMsgRecvRequest { id: id, timeout: timeout, tags: tags.as_ref(), min: min, max: max });
+    let result = recv(move |request| {
+        match request {
+            SubkernelMsgRecvReply { count } => Ok(*count),
+            SubkernelError(status) => Err(copy_subkernel_status(status)),
+            _ => {
+                send(&Log(format_args!("unexpected reply: {:?}\n", request)));
+                loop {}
             }
-            *count
-        } else if let SubkernelError(status) = request {
-            match status {
-                SubkernelStatus::IncorrectState => raise!("SubkernelError",
-                    "Subkernel not running"),
-                SubkernelStatus::Timeout => raise!("SubkernelError",
-                    "Subkernel timed out"),
-                SubkernelStatus::CommLost => raise!("SubkernelError",
-                    "Lost communication with satellite"),
-                SubkernelStatus::OtherError => raise!("SubkernelError",
-                    "An error occurred during subkernel operation"),
-                SubkernelStatus::Exception(e) => unsafe { crate::eh_artiq::raise(e) },
-            }
-        } else {
-            send(&Log(format_args!("unexpected reply: {:?}\n", request)));
-            loop {}
         }
-    })
+    });
+    match result {
+        Ok(count) => count,
+        Err(status) => raise_subkernel_status(status)
+    }
     // RpcRecvRequest should be called `count` times after this to receive message data
 }
 
